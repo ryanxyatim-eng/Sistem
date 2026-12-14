@@ -1,0 +1,215 @@
+Kerangka "Gmail Anti Sadap"
+
+**Framework pertahanan berlapis terhadap intersepsi, pembajakan akun, dan pengawasan email**
+Versi 1.0 · 14 Desember 2026 · Bahasa Indonesia
+
+---
+
+> **Catatan kejujuran di awal.** Tidak ada Gmail yang "kebal sadap" secara absolut. Gmail **tidak** dienkripsi end-to-end secara default: Google memproses isi pesan (spam, indexing, fitur pintar) dan dapat menyerahkan data melalui proses hukum yang sah. Yang bisa dibangun adalah **kerangka mitigasi berlapis** yang menutup vektor sadap paling umum — pembajakan akun, forwarding/filter jahil, akses pihak ketiga — dan memindahkan kerahasiaan *isi* pesan ke enkripsi sisi klien.
+>
+> **Ruang lingkup etis.** Dokumen ini murni **defensif**: melindungi akun dari akses tanpa izin. Ini bukan panduan untuk menghindari penyelidikan hukum, menghilangkan jejak audit, atau menyembunyikan aktivitas dari administrator domain yang berwenang.
+
+---
+
+## 0. Tujuan & ruang lingkup
+
+- **Tujuan:** menyediakan struktur (kerangka) untuk merancang, mengaudit, dan memelihara postur keamanan Gmail.
+- **Aset yang dilindungi**
+  - Integritas akun (hanya pemilik yang bisa masuk)
+  - Kerahasiaan isi pesan
+  - Kerahasiaan metadata (siapa, kapan, dari mana)
+  - Keberlanjutan akses (tidak terkunci oleh pemulihan yang dibajak)
+- **Di luar ruang lingkup**
+  - Anonimitas total / anti-forensik
+  - Perlindungan terhadap perintah hukum kepada penyedia
+  - Keamanan perangkat atau akun **lawan bicara**
+- **Output yang diharapkan:** daftar kontrol, checklist audit, matriks ancaman→kontrol, playbook insiden, dan roadmap.
+
+---
+
+## 1. Model ancaman (*Threat Model*)
+
+| # | Vektor | Penyerang tipikal | Yang bocor | Dampak |
+|---|--------|-------------------|------------|--------|
+| 1 | Phishing / *Adversary-in-the-Middle* / kredensial bocor | Pelaku massal, spear-phisher | Kredensial + token sesi | Akses penuh, diam-diam |
+| 2 | SIM swap & pembajakan kanal pemulihan | Pelaku bertarget | Reset password | *Takeover* permanen |
+| 3 | **Auto-forwarding & filter jahil** | Siapa pun yang pernah punya akses 5 menit | Salinan seluruh surat masuk | Sadap pasif, sulit terdeteksi |
+| 4 | Delegasi akun, OAuth, *App Password*, IMAP/POP | Aplikasi pihak ketiga, mantan akses | Akses mailbox permanen | Sadap tanpa login ulang |
+| 5 | Sesi & perangkat aktif / cookie dicuri | Malware, *infostealer* | Akses tanpa MFA | Bypass autentikasi |
+| 6 | MITM jaringan, CA palsu, DNS spoofing | Aktor jaringan / Wi-Fi publik | Isi saat transit | Intersepsi transport |
+| 7 | Penyedia & *legal interception* | Google / otoritas berwenang | Isi + metadata di server | Paparan data di sisi penyedia |
+| 8 | Metadata & *tracking pixel* | Pengiklan, pengamat | IP, subjek, waktu, klien, lokasi | Profiling |
+| 9 | Perangkat penerima terinfeksi | Aktor bertarget | Isi setelah didekripsi | E2E jadi sia-sia |
+| 10 | Insider / admin Workspace | Orang dalam organisasi | Semua, incl. audit log | Sadap level domain |
+
+**Profil risiko (pilih salah satu sebelum lanjut):** `Individu umum` · `Jurnalis/aktivis/publik figur` · `Organisasi / Google Workspace admin`. Profil menentukan seberapa ketat L0–L6 diterapkan.
+
+---
+
+## 2. Prinsip desain
+
+1. **Defense in depth** — tidak ada satu kontrol yang dianggap cukup.
+2. **Least privilege & zero standing access** — akses diberikan saat diperlukan, lalu dicabut.
+3. **Enkripsi sisi klien untuk isi** — terima bahwa **subjek dan metadata tetap terbuka**.
+4. **Verifikasi out-of-band** — perubahan kunci/identitas dikonfirmasi lewat kanal lain.
+5. **Deny by default** — forwarding, delegasi, IMAP/POP, app password = mati kecuali ada alasan.
+6. **Auditability** — setiap perubahan konfigurasi harus bisa direkonstruksi.
+7. **Recoverability** — pemulihan akun justru sering menjadi titik lemah; diamankan seketat login.
+8. **Threat-model driven** — kontrol mengikuti ancaman, bukan mengikuti tren tools.
+
+---
+
+## 3. Arsitektur berlapis
+
+### L0 — Identitas & autentikasi
+- **Tujuan:** menghilangkan kredensial sebagai titik tunggal kegagalan.
+- **Kontrol:** passkey / FIDO2 (kunci perangkat keras lebih baik), MFA non-SMS, **Advanced Protection Program** untuk profil risiko tinggi, password unik panjang, rotasi setelah insiden.
+- **Verifikasi:** `myaccount.google.com/security` → tidak ada metode login berbasis SMS/OTP aplikasi.
+- **Keterbatasan:** APP membatasi aplikasi pihak ketiga; butuh 2 kunci fisik + kanal pemulihan yang matang.
+
+### L1 — Akses, aplikasi & sesi
+- **Tujuan:** memastikan tidak ada "pintu belakang" yang tetap hidup setelah password diganti.
+- **Kontrol:** cabut OAuth pihak ketiga tak dikenal, **App Password = 0**, tutup sesi semua perangkat, tinjau daftar perangkat, nonaktifkan akses "less secure".
+- **Verifikasi:** Security Checkup → *Third-party apps*, *Your devices*, *Recent security activity*.
+- **Keterbatasan:** mengganti password **tidak** otomatis mencabut token OAuth lama — ini jebakan umum.
+
+### L2 — Konfigurasi mailbox ← *titik sadap paling sering terlewat*
+- **Tujuan:** menutup intersepsi diam-diam di dalam akun sendiri.
+- **Kontrol**
+  - `Settings → Forwarding and POP/IMAP` → forwarding **off**, POP **off**, IMAP **off** (kecuali perlu).
+  - `Filters and Blocked Addresses` → hapus aturan `Forward it to`, `Skip the Inbox`, `Delete it`, atau filter berbasis kata kunci yang menyembunyikan notifikasi keamanan.
+  - `Accounts → Grant access to your account` → delegasi **0**.
+  - Cek label, arsip, dan folder *Sent* untuk kiriman yang tidak Anda buat.
+- **Verifikasi:** kirim email uji ke diri sendiri, baca **header asli** (`Show original`): `Received`, `Return-Path`, `Delivered-To`, `X-Forwarded-For`.
+- **Keterbatasan:** pada Workspace, aturan *routing*/*content compliance* level domain bisa tetap meneruskan surat meski setting pengguna bersih → butuh akses admin.
+
+### L3 — Kerahasiaan isi (E2E)
+- **Tujuan:** Google/pengamat jaringan hanya melihat ciphertext.
+- **Kontrol:** OpenPGP (Mailvelope, Thunderbird native) atau S/MIME; kunci disimpan di perangkat, bukan di webmail; **verifikasi sidik jari kunci lewat kanal terpisah**; rotasi & pencabutan kunci; enkripsi lampiran.
+- **Verifikasi:** dekripsi berhasil di dua arah; sidik jari cocok via telepon/tatap muka.
+- **Keterbatasan:** subjek, pengirim, penerima, waktu, ukuran pesan tetap plain; tidak berguna bila lawan bicara tidak pakai E2E; ekstensi browser menambah permukaan serangan; Gmail web tidak mendukung PGP native.
+
+### L4 — Transport & jaringan
+- **Tujuan:** melindungi sambungan dan mengurangi kebocoran IP.
+- **Kontrol:** TLS wajib (cek `Received` header), HTTPS/HSTS, DNSSEC, klien email terverifikasi, hindari Wi-Fi publik tanpa perlindungan, pertimbangkan VPN/Tor bila model ancaman memerlukan, matikan auto-load gambar eksternal.
+- **Verifikasi:** `Show original` → baris `TLS`/`version=`; tidak ada `received-spf: softfail` mencurigakan.
+- **Keterbatasan:** TLS hanya melindungi *antar hop*, bukan di server penyedia; VPN memindahkan kepercayaan ke operator VPN.
+
+### L5 — Operasional / OPSEC
+- **Tujuan:** mengurangi kesalahan manusia, bukan kesalahan perangkat lunak.
+- **Kontrol:** kompartementalisasi akun (identitas berbeda untuk risiko berbeda), retensi & penghapusan aman, hindari membuka lampiran/link di perangkat utama, verifikasi permintaan sensitif lewat kanal lain, kebersihan perangkat (OS/update/antimalware), sadar *shoulder surfing* & notifikasi layar kunci.
+- **Keterbatasan:** disiplin menurun seiring waktu → jadwalkan audit berkala.
+
+### L6 — Deteksi, logging & respons
+- **Tujuan:** sadap yang berhasil tetap cepat ketahuan.
+- **Kontrol:** notifikasi login & perubahan keamanan aktif, tinjau `Recent security activity` berkala, catat baseline konfigurasi (forwarding/filter/delegasi) untuk diff, aktifkan audit log & alert admin pada Workspace.
+
+---
+
+## 4. Checklist audit — "Apakah Gmail saya sedang disadap?"
+
+Jalankan dari perangkat yang **bersih**, lalu catat hasilnya.
+
+- [ ] `Gmail → Settings → Forwarding and POP/IMAP` — tidak ada alamat forwarding asing; status *disabled*; POP/IMAP mati
+- [ ] `Settings → Filters and Blocked Addresses` — tidak ada filter yang meneruskan, menghapus, atau menyembunyikan surat
+- [ ] `Settings → Accounts → Grant access to your account` — tidak ada delegasi
+- [ ] `Settings → Accounts and Import → Other Google account settings` — cek ulang
+- [ ] `myaccount.google.com → Security → Third-party apps with account access` — cabut yang tak dikenal / tak dipakai
+- [ ] `Security → App passwords` — **nol** (jika ada, hapus & pindah ke passkey/OAuth)
+- [ ] `Security → Your devices` — semua perangkat dikenal; *Sign out* pada yang asing
+- [ ] `Security → Recent security activity` — tidak ada login/lokasi mencurigakan
+- [ ] `Security → Recovery email & phone` — milik sendiri, aktif, dan tidak bisa di-SIM-swap
+- [ ] `Security → 2-Step Verification / Passkeys` — aktif; metode SMS tidak dipakai
+- [ ] `security.google.com` → **Security Checkup** selesai, tidak ada temuan merah
+- [ ] Kotak *Sent* — tidak ada email yang tidak Anda kirim
+- [ ] Uji kirim ke diri sendiri → `Show original` → baca `Received`, `Delivered-To`, `Return-Path`
+- [ ] *(Workspace)* Admin console → aturan routing, *content compliance*, dan **Email Log Search** untuk penerusan level domain
+- [ ] `haveibeenpwned.com` — cek kebocoran kredensial terkait alamat ini
+
+> **Urutan penting:** kalau ditemukan indikasi, **jangan** langsung ganti password dari perangkat yang mungkin terinfeksi. Ikuti §6.
+
+---
+
+## 5. Matriks ancaman → kontrol
+
+| Ancaman (§1) | Kontrol utama | Lapisan | Deteksi |
+|---|---|---|---|
+| 1 Phishing / AiTM | Passkey FIDO2, APP | L0 | Notifikasi login |
+| 2 SIM swap / recovery | Recovery hardened, tanpa SMS | L0 | Cek metode pemulihan |
+| 3 Forwarding & filter jahil | Deny-by-default, audit header | L2 | Diff konfigurasi |
+| 4 OAuth / delegasi / app password | Revoke berkala, zero standing access | L1 | Security Checkup |
+| 5 Sesi / cookie curi | Sign-out all, device review | L1 | Recent activity |
+| 6 MITM jaringan | TLS, klien aman, gambar eksternal off | L4 | Header `Received` |
+| 7 Penyedia / legal process | E2E sisi klien, minimasi retensi | L3 + L5 | Tidak bisa dideteksi |
+| 8 Metadata & tracker | Blok remote images, kompartementalisasi | L4 + L5 | Header & pixel log |
+| 9 Perangkat lawan bicara | Verifikasi OOB, edukasi dua arah | L5 | Konfirmasi isi |
+| 10 Insider Workspace | Audit log, least privilege admin, alert | L6 | Email Log Search |
+
+---
+
+## 6. Playbook respons insiden (ringkas)
+
+**Indikator:** login dari lokasi/perangkat asing · filter atau forwarding baru · email terkirim atas nama Anda · notifikasi "akses diberikan" · password tiba-tiba tidak bekerja.
+
+1. **Isolasi** — pindah ke perangkat bersih & jaringan tepercaya; jangan pakai sesi lama.
+2. **Putus akses** — *Sign out of all devices*, lalu ganti password + **cabut semua token OAuth, App Password, dan delegasi** (urutan ini krusial).
+3. **Bersihkan konfigurasi** — hapus forwarding & filter jahil; matikan POP/IMAP.
+4. **Amankan pemulihan** — perbarui recovery email/telepon, aktifkan passkey/APP.
+5. **Rotasi kunci** — cabut & terbitkan ulang kunci PGP/S/MIME; beri tahu lawan bicara lewat kanal lain.
+6. **Simpan bukti** — header asli, screenshot, catatan waktu dalam UTC; jangan hapus jejak sebelum didokumentasi.
+7. **Notifikasi & tinjauan** — beri tahu kontak yang mungkin menerima email palsu; lakukan post-mortem: *lewat mana penyerang masuk?*
+
+---
+
+## 7. Keterbatasan & trade-off
+
+- E2E **tidak** menyembunyikan subjek, pengirim, penerima, waktu, dan ukuran pesan.
+- E2E hanya efektif bila **kedua pihak** menggunakannya dan sidik jari kunci diverifikasi.
+- Gmail web tidak native PGP → bergantung pada ekstensi/klien, yang merupakan permukaan serangan tambahan.
+- Advanced Protection mengurangi kenyamanan & kompatibilitas aplikasi pihak ketiga.
+- Tidak ada perlindungan terhadap perangkat penerima yang sudah terinfeksi, maupun terhadap permintaan data yang sah ke penyedia.
+- Keamanan maksimal vs. keterpakaian: kerangka ini sengaja menyediakan **tingkatan**, bukan satu tombol.
+
+---
+
+## 8. Roadmap implementasi
+
+| Fase | Aksi | Waktu |
+|---|---|---|
+| **Hari ini** | Security Checkup; aktifkan passkey; cabut forwarding, filter jahil, delegasi, OAuth asing; App Password → 0; sign-out semua perangkat | ~15 menit |
+| **Minggu ini** | Advanced Protection (profil risiko tinggi); audit header uji; amankan recovery; bersihkan perangkat; cek kebocoran kredensial | ~1–2 jam |
+| **Lanjutan** | PGP/S/MIME + manajemen kunci & verifikasi OOB; kompartementalisasi akun; kebijakan retensi; audit log/alert Workspace; jadwal audit triwulan | Berkelanjutan |
+
+---
+
+## 9. Indikator keberhasilan (terukur)
+
+- Forwarding asing: **0** · Filter mencurigakan: **0** · App Password: **0** · Delegasi tak dikenal: **0**
+- Perangkat aktif: **100% dikenal** · Passkey/FIDO2: **aktif** · Metode SMS untuk login: **0**
+- Recovery terverifikasi · Kunci E2E terverifikasi dua arah · Baseline konfigurasi terdokumentasi & ada jadwal diff
+
+---
+
+## 10. Referensi & alat (titik mulai)
+
+- Google **Security Checkup** (`security.google.com`) dan **Advanced Protection Program**
+- Gmail: `Forwarding and POP/IMAP`, `Filters`, `Grant access to your account`, `Show original`
+- Google Workspace Admin: **Email Log Search**, routing & content compliance rules, audit log
+- **EFF – Surveillance Self-Defense** (panduan threat modeling)
+- OpenPGP / Mailvelope / Thunderbird, S/MIME untuk enkripsi sisi klien
+- Have I Been Pwned untuk kredensial bocor
+- Konteks kepatuhan Indonesia: UU Pelindungan Data Pribadi & UU ITE (perlindungan data, bukan anti-forensik)
+
+---
+
+## 11. Keputusan yang masih perlu dibuat
+
+1. **Profil risiko** — individu umum, figur publik, atau admin Workspace? (menentukan ketatnya L0 & L6)
+2. **Domain** — Gmail pribadi atau Google Workspace dengan aturan level domain?
+3. **Lawan bicara** — apakah bersedia ikut E2E? Tanpa ini, L3 tidak memberi nilai.
+4. **Retensi & backup** — berapa lama surat disimpan, dan di mana salinannya berada?
+5. **Bentuk turunan** — apakah kerangka ini akan dijabarkan menjadi SOP, slide, arsitektur teknis, atau audit langsung terhadap akun?
+
+---
+
+*Kerangka ini bersifat defensif dan edukatif. Keamanan bersifat probabilistik: tidak ada konfigurasi yang menjamin kekebalan absolut terhadap intersepsi.*
